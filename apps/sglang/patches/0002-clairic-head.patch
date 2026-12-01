@@ -1,0 +1,1061 @@
+diff --git a/python/sglang/srt/layers/clairic_sm120.py b/python/sglang/srt/layers/clairic_sm120.py
+new file mode 100644
+index 00000000..0d4924db
+--- /dev/null
++++ b/python/sglang/srt/layers/clairic_sm120.py
+@@ -0,0 +1,1030 @@
++"""In-worker ClairicHead readout for SGLang.
++
++`maybe_run_extend` runs `ClairicHead` (`fast_read_layout_gpu_only`) inside
++`LogitsProcessor.forward` on TP rank 0 when `CLAIRIC_HEAD_DIR` is set and a request carries a
++4-token in-vocabulary readout tag `[248319, 248318, hi, lo]`, and writes only the compact FP32
++output vector to `/dev/shm`. Adapted from geudrik/clairic-sm120-serve (Apache-2.0).
++"""
++
++from __future__ import annotations
++
++import math
++from typing import Any
++
++import torch
++import triton
++import triton.language as tl
++
++
++# -----------------------------------------------------------------------------
++# 1. Fused Span Pointer Argmax + Max-Softmax Probability Kernel
++# -----------------------------------------------------------------------------
++# Computes over s in [0, S), w in [0, W) with s + w < S:
++#   score[f, s, w] = start[f, s] + end[f, s + w] + length_bias[w]
++# Returns per field f:
++#   best_flat_idx[f] = argmax_{s * W + w} score[f, s, w]  (first index wins ties)
++#   max_prob[f]      = exp(max_score[f] - logsumexp_{s, w} score[f, s, w])
++
++
++@triton.jit
++def _span_stage1_kernel(
++    Start_ptr: tl.tensor,
++    End_ptr: tl.tensor,
++    Bias_ptr: tl.tensor,
++    OutMax_ptr: tl.tensor,
++    OutIdx_ptr: tl.tensor,
++    OutSum_ptr: tl.tensor,
++    stride_sf: tl.int64,
++    stride_ef: tl.int64,
++    S: tl.int32,
++    NUM_TILES: tl.int32,
++    W: tl.constexpr,
++    BLOCK_S: tl.constexpr,
++) -> None:
++    f = tl.program_id(0).to(tl.int64)
++    tile_s = tl.program_id(1)
++    s_base = tile_s * BLOCK_S
++
++    offs_s = s_base + tl.arange(0, BLOCK_S)
++    offs_w = tl.arange(0, W)
++    mask_s = offs_s < S
++
++    start_vals = tl.load(Start_ptr + f * stride_sf + offs_s, mask=mask_s, other=-float("inf")).to(tl.float32)
++    bias_vals = tl.load(Bias_ptr + offs_w).to(tl.float32)
++
++    end_pos = offs_s[:, None] + offs_w[None, :]
++    valid = (offs_s[:, None] < S) & (end_pos < S)
++    end_vals = tl.load(End_ptr + f * stride_ef + end_pos, mask=valid, other=-float("inf")).to(tl.float32)
++
++    scores = tl.where(valid, start_vals[:, None] + end_vals + bias_vals[None, :], -float("inf"))
++    flat_scores = tl.reshape(scores, (BLOCK_S * W,))
++    flat_indices = tl.reshape(offs_s[:, None] * W + offs_w[None, :], (BLOCK_S * W,)).to(tl.int64)
++
++    # Negate index in tie-break or use triton argmax; tl.argmax returns lowest index on ties when values equal
++    tile_max = tl.max(flat_scores, axis=0)
++    # Explicit smallest-index tie break matching PyTorch argmax
++    is_max = flat_scores == tile_max
++    best_local_idx = tl.min(tl.where(is_max, flat_indices, (1 << 60)), axis=0)
++
++    safe_max = tl.where(tile_max == -float("inf"), 0.0, tile_max)
++    tile_sum = tl.sum(tl.where(flat_scores == -float("inf"), 0.0, tl.exp(flat_scores - safe_max)), axis=0)
++
++    out_off = f * NUM_TILES + tile_s
++    tl.store(OutMax_ptr + out_off, tile_max)
++    tl.store(OutIdx_ptr + out_off, best_local_idx)
++    tl.store(OutSum_ptr + out_off, tile_sum)
++
++
++@triton.jit
++def _reduce_stage2_kernel(
++    TileMax_ptr: tl.tensor,
++    TileIdx_ptr: tl.tensor,
++    TileSum_ptr: tl.tensor,
++    OutIdx_ptr: tl.tensor,
++    OutMetric_ptr: tl.tensor,
++    NUM_TILES: tl.int32,
++    BLOCK_T: tl.constexpr,
++    RETURN_PROB: tl.constexpr,
++) -> None:
++    row = tl.program_id(0).to(tl.int64)
++    base = row * NUM_TILES
++
++    global_max = -float("inf")
++    global_idx = tl.full((), 1 << 60, dtype=tl.int64)
++    global_sum = 0.0
++
++    for t_start in range(0, NUM_TILES, BLOCK_T):
++        offs = t_start + tl.arange(0, BLOCK_T)
++        mask = offs < NUM_TILES
++        tmax = tl.load(TileMax_ptr + base + offs, mask=mask, other=-float("inf"))
++        tidx = tl.load(TileIdx_ptr + base + offs, mask=mask, other=(1 << 60))
++        tsum = tl.load(TileSum_ptr + base + offs, mask=mask, other=0.0)
++
++        chunk_max = tl.max(tmax, axis=0)
++        chunk_idx = tl.min(tl.where(tmax == chunk_max, tidx, (1 << 60)), axis=0)
++        safe_cmax = tl.where(chunk_max == -float("inf"), 0.0, chunk_max)
++        chunk_sum = tl.sum(tl.where(mask & (tmax > -float("inf")), tsum * tl.exp(tmax - safe_cmax), 0.0), axis=0)
++
++        if chunk_max > global_max:
++            prev_scale = tl.where(global_max == -float("inf"), 0.0, tl.exp(global_max - chunk_max))
++            global_sum = global_sum * prev_scale + chunk_sum
++            global_max = chunk_max
++            global_idx = chunk_idx
++        elif chunk_max == global_max:
++            global_sum = global_sum + chunk_sum
++            global_idx = tl.minimum(global_idx, chunk_idx)
++        else:
++            global_sum = global_sum + chunk_sum * tl.exp(chunk_max - global_max)
++
++    all_neg_inf = global_max == -float("inf")
++    safe_idx = tl.where(all_neg_inf, 0, global_idx)
++    lse = tl.where(all_neg_inf, -float("inf"), global_max + tl.log(global_sum))
++    raw_metric = tl.exp(global_max - lse) if RETURN_PROB else (global_max - lse)
++    metric = tl.where(all_neg_inf, 0.0 if RETURN_PROB else -float("inf"), raw_metric)
++    tl.store(OutIdx_ptr + row, safe_idx)
++    tl.store(OutMetric_ptr + row, metric)
++
++
++def fused_span_argmax_prob(
++    start: torch.Tensor,
++    end: torch.Tensor,
++    length_bias: torch.Tensor,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Return `(best_flat_idx: int64[F], max_prob: float32[F])` matching `span_scores` + `compact_output`."""
++    F_rows, S = start.shape
++    W = length_bias.shape[0]
++    if F_rows == 0:
++        return (
++            torch.empty((0,), dtype=torch.long, device=start.device),
++            torch.empty((0,), dtype=torch.float32, device=start.device),
++        )
++    if W != 64:
++        # Fallback for non-64 width
++        padded = torch.nn.functional.pad(end.float(), (0, W - 1), value=float("-inf"))
++        scores = (start.float().unsqueeze(-1) + padded.unfold(-1, W, 1) + length_bias.float()).flatten(1)
++        return scores.argmax(dim=1), torch.softmax(scores, dim=1).amax(dim=1)
++
++    start_c = start.contiguous()
++    end_c = end.contiguous()
++    bias_c = length_bias.contiguous()
++
++    BLOCK_S = 64
++    num_tiles = triton.cdiv(S, BLOCK_S)
++    tile_max = torch.empty((F_rows, num_tiles), dtype=torch.float32, device=start.device)
++    tile_idx = torch.empty((F_rows, num_tiles), dtype=torch.int64, device=start.device)
++    tile_sum = torch.empty((F_rows, num_tiles), dtype=torch.float32, device=start.device)
++
++    _span_stage1_kernel[(F_rows, num_tiles)](
++        start_c,
++        end_c,
++        bias_c,
++        tile_max,
++        tile_idx,
++        tile_sum,
++        start_c.stride(0),
++        end_c.stride(0),
++        S,
++        num_tiles,
++        W=64,
++        BLOCK_S=BLOCK_S,
++        num_warps=4,
++    )
++
++    out_idx = torch.empty((F_rows,), dtype=torch.int64, device=start.device)
++    out_prob = torch.empty((F_rows,), dtype=torch.float32, device=start.device)
++    block_t = min(1024, triton.next_power_of_2(max(1, num_tiles)))
++    _reduce_stage2_kernel[(F_rows,)](
++        tile_max,
++        tile_idx,
++        tile_sum,
++        out_idx,
++        out_prob,
++        num_tiles,
++        BLOCK_T=block_t,
++        RETURN_PROB=True,
++        num_warps=4,
++    )
++    return out_idx, out_prob
++
++
++# -----------------------------------------------------------------------------
++# 2. Two-Stage Tiled Vocabulary Argmax + Logprob (+ Optional xgrammar Bitmask)
++# -----------------------------------------------------------------------------
++
++
++@triton.jit
++def _vocab_stage1_kernel(
++    Logits_ptr: tl.tensor,
++    Bitmask_ptr: tl.tensor,
++    OutMax_ptr: tl.tensor,
++    OutIdx_ptr: tl.tensor,
++    OutSum_ptr: tl.tensor,
++    stride_lr: tl.int64,
++    stride_br: tl.int64,
++    V: tl.int32,
++    MASK_WORDS: tl.int32,
++    NUM_TILES: tl.int32,
++    HAS_BITMASK: tl.constexpr,
++    BLOCK_V: tl.constexpr,
++) -> None:
++    row = tl.program_id(0).to(tl.int64)
++    tile = tl.program_id(1)
++    v_start = tile * BLOCK_V
++    offs = v_start + tl.arange(0, BLOCK_V)
++    in_bounds = offs < V
++
++    vals = tl.load(Logits_ptr + row * stride_lr + offs, mask=in_bounds, other=-float("inf")).to(tl.float32)
++
++    if HAS_BITMASK:
++        word_idx = offs >> 5
++        bit_idx = offs & 31
++        word_ok = in_bounds & (word_idx < MASK_WORDS)
++        words = tl.load(Bitmask_ptr + row * stride_br + word_idx, mask=word_ok, other=0).to(tl.int32)
++        allowed = ((words >> bit_idx) & 1) != 0
++        vals = tl.where(in_bounds & allowed, vals, -float("inf"))
++
++    tile_max = tl.max(vals, axis=0)
++    best_idx = tl.min(tl.where(vals == tile_max, offs.to(tl.int64), (1 << 60)), axis=0)
++    safe_max = tl.where(tile_max == -float("inf"), 0.0, tile_max)
++    tile_sum = tl.sum(tl.where(vals == -float("inf"), 0.0, tl.exp(vals - safe_max)), axis=0)
++
++    out_off = row * NUM_TILES + tile
++    tl.store(OutMax_ptr + out_off, tile_max)
++    tl.store(OutIdx_ptr + out_off, best_idx)
++    tl.store(OutSum_ptr + out_off, tile_sum)
++
++
++@triton.jit
++def _vocab_stage2_with_targets_kernel(
++    Logits_ptr: tl.tensor,
++    Bitmask_ptr: tl.tensor,
++    TileMax_ptr: tl.tensor,
++    TileIdx_ptr: tl.tensor,
++    TileSum_ptr: tl.tensor,
++    ScoreIds_ptr: tl.tensor,
++    OutIdx_ptr: tl.tensor,
++    OutChosenLP_ptr: tl.tensor,
++    OutTargetLP_ptr: tl.tensor,
++    stride_lr: tl.int64,
++    stride_br: tl.int64,
++    stride_sr: tl.int64,
++    stride_tr: tl.int64,
++    MASK_WORDS: tl.int32,
++    NUM_TILES: tl.int32,
++    NUM_SCORE_IDS: tl.int32,
++    HAS_BITMASK: tl.constexpr,
++    HAS_SCORE_IDS: tl.constexpr,
++    SCORE_IDS_2D: tl.constexpr,
++    BLOCK_T: tl.constexpr,
++) -> None:
++    row = tl.program_id(0).to(tl.int64)
++    base = row * NUM_TILES
++
++    global_max = -float("inf")
++    global_idx = tl.full((), 1 << 60, dtype=tl.int64)
++    global_sum = 0.0
++
++    for t_start in range(0, NUM_TILES, BLOCK_T):
++        offs = t_start + tl.arange(0, BLOCK_T)
++        mask = offs < NUM_TILES
++        tmax = tl.load(TileMax_ptr + base + offs, mask=mask, other=-float("inf"))
++        tidx = tl.load(TileIdx_ptr + base + offs, mask=mask, other=(1 << 60))
++        tsum = tl.load(TileSum_ptr + base + offs, mask=mask, other=0.0)
++
++        chunk_max = tl.max(tmax, axis=0)
++        chunk_idx = tl.min(tl.where(tmax == chunk_max, tidx, (1 << 60)), axis=0)
++        safe_cmax = tl.where(chunk_max == -float("inf"), 0.0, chunk_max)
++        chunk_sum = tl.sum(tl.where(mask & (tmax > -float("inf")), tsum * tl.exp(tmax - safe_cmax), 0.0), axis=0)
++
++        if chunk_max > global_max:
++            prev_scale = tl.where(global_max == -float("inf"), 0.0, tl.exp(global_max - chunk_max))
++            global_sum = global_sum * prev_scale + chunk_sum
++            global_max = chunk_max
++            global_idx = chunk_idx
++        elif chunk_max == global_max:
++            global_sum = global_sum + chunk_sum
++            global_idx = tl.minimum(global_idx, chunk_idx)
++        else:
++            global_sum = global_sum + chunk_sum * tl.exp(chunk_max - global_max)
++
++    all_neg_inf = global_max == -float("inf")
++    safe_idx = tl.where(all_neg_inf, 0, global_idx)
++    lse = tl.where(all_neg_inf, -float("inf"), global_max + tl.log(global_sum))
++    chosen_lp = tl.where(all_neg_inf, -float("inf"), global_max - lse)
++    tl.store(OutIdx_ptr + row, safe_idx)
++    tl.store(OutChosenLP_ptr + row, chosen_lp)
++
++    if HAS_SCORE_IDS:
++        score_base = row * stride_sr if SCORE_IDS_2D else 0
++        for k in range(NUM_SCORE_IDS):
++            tid = tl.load(ScoreIds_ptr + score_base + k).to(tl.int64)
++            valid_tid = tid >= 0
++            safe_tid = tl.where(valid_tid, tid, 0)
++            tval = tl.load(Logits_ptr + row * stride_lr + safe_tid, mask=valid_tid, other=-float("inf")).to(tl.float32)
++            if HAS_BITMASK:
++                w_idx = safe_tid >> 5
++                b_idx = (safe_tid & 31).to(tl.int32)
++                word = tl.load(Bitmask_ptr + row * stride_br + w_idx, mask=valid_tid & (w_idx < MASK_WORDS), other=0).to(tl.int32)
++                allowed = ((word >> b_idx) & 1) != 0
++                tval = tl.where(valid_tid & allowed, tval, -float("inf"))
++            out_t = tl.where(valid_tid & (~all_neg_inf) & (tval > -float("inf")), tval - lse, -float("inf"))
++            tl.store(OutTargetLP_ptr + row * stride_tr + k, out_t)
++
++
++def fused_vocab_argmax_logprob(
++    logits: torch.Tensor,
++    bitmask: torch.Tensor | None = None,
++    score_ids: torch.Tensor | None = None,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
++    """Two-stage tiled reduction over `[rows, V]` BF16/FP16/FP32 logits without `[rows, V]` FP32 output allocation.
++
++    Returns `(chosen_ids: int64[rows], chosen_logprobs: float32[rows], target_logprobs: float32[rows, K] | None)`.
++    """
++    rows, V = logits.shape
++    if rows == 0:
++        return (
++            torch.empty((0,), dtype=torch.long, device=logits.device),
++            torch.empty((0,), dtype=torch.float32, device=logits.device),
++            torch.empty((0, score_ids.numel()), dtype=torch.float32, device=logits.device)
++            if score_ids is not None
++            else None,
++        )
++    assert logits.stride(-1) == 1, "logits must be contiguous along vocab axis"
++    has_mask = bitmask is not None
++    mask_words = 0
++    stride_br = 0
++    if has_mask:
++        assert bitmask is not None and bitmask.stride(-1) == 1
++        mask_words = bitmask.shape[1]
++        stride_br = bitmask.stride(0)
++
++    BLOCK_V = 4096
++    num_tiles = triton.cdiv(V, BLOCK_V)
++    tile_max = torch.empty((rows, num_tiles), dtype=torch.float32, device=logits.device)
++    tile_idx = torch.empty((rows, num_tiles), dtype=torch.int64, device=logits.device)
++    tile_sum = torch.empty((rows, num_tiles), dtype=torch.float32, device=logits.device)
++
++    _vocab_stage1_kernel[(rows, num_tiles)](
++        logits,
++        bitmask if has_mask else logits,
++        tile_max,
++        tile_idx,
++        tile_sum,
++        logits.stride(0),
++        stride_br,
++        V,
++        mask_words,
++        num_tiles,
++        HAS_BITMASK=has_mask,
++        BLOCK_V=BLOCK_V,
++        num_warps=8,
++    )
++
++    out_idx = torch.empty((rows,), dtype=torch.int64, device=logits.device)
++    out_lp = torch.empty((rows,), dtype=torch.float32, device=logits.device)
++    has_targets = score_ids is not None and score_ids.numel() > 0
++    score_ids_2d = bool(has_targets and score_ids is not None and score_ids.ndim == 2)
++    num_targets = (
++        int(score_ids.shape[1] if score_ids_2d else score_ids.numel())
++        if has_targets and score_ids is not None
++        else 0
++    )
++    stride_sr = int(score_ids.stride(0)) if score_ids_2d and score_ids is not None else 0
++    out_targets = (
++        torch.empty((rows, num_targets), dtype=torch.float32, device=logits.device)
++        if has_targets
++        else None
++    )
++
++    block_t = min(1024, triton.next_power_of_2(max(1, num_tiles)))
++    _vocab_stage2_with_targets_kernel[(rows,)](
++        logits,
++        bitmask if has_mask else logits,
++        tile_max,
++        tile_idx,
++        tile_sum,
++        score_ids if has_targets else out_idx,
++        out_idx,
++        out_lp,
++        out_targets if has_targets and out_targets is not None else out_lp,
++        logits.stride(0),
++        stride_br,
++        stride_sr,
++        out_targets.stride(0) if out_targets is not None else 0,
++        mask_words,
++        num_tiles,
++        num_targets,
++        HAS_BITMASK=has_mask,
++        HAS_SCORE_IDS=has_targets,
++        SCORE_IDS_2D=score_ids_2d,
++        BLOCK_T=block_t,
++        num_warps=4,
++    )
++    return out_idx, out_lp, out_targets
++
++
++def fast_read_slots(
++    states: torch.Tensor,
++    output_weight: torch.Tensor,
++    chunk: int = 512,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """SM120 `read_slots`: BF16 Tensor-Core GEMM + two-stage tiled logprob reduction."""
++    ids, probabilities = [], []
++    w_dtype = output_weight.dtype
++    for rows in states.split(chunk):
++        logits = torch.matmul(rows.to(w_dtype), output_weight.t())
++        best_ids, best_lp, _ = fused_vocab_argmax_logprob(logits)
++        ids.append(best_ids)
++        probabilities.append(best_lp)
++    return torch.cat(ids), torch.cat(probabilities)
++
++
++# -----------------------------------------------------------------------------
++# 3. Fast ClairicHead Readout (Single-Pass Tiled Norm + Precomputed-KV SDPA + Fused Span/Slots)
++# -----------------------------------------------------------------------------
++
++
++def _tiled_token_projections(
++    head: Any,
++    hidden: torch.Tensor,
++    start: int,
++    stop: int,
++    need_span_key: bool,
++    need_tag_key: bool,
++    need_trim: bool,
++    tile_tokens: int = 4096,
++) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
++    """Compute `memory = head.memory_in(head.token_norm(hidden[:stop].float()))` AND
++    optional `span_key`, `tag_key`, `trim` on `hidden[start:stop]` in a SINGLE tiled pass,
++    avoiding the three separate `[stop, 5120]` FP32 allocations (`>2 GiB` saved at 35K tokens).
++    """
++    mem_chunks: list[torch.Tensor] = []
++    for pos in range(0, stop, tile_tokens):
++        end_pos = min(stop, pos + tile_tokens)
++        normed = head.token_norm(hidden[pos:end_pos].float())
++        mem_chunks.append(head.memory_in(normed))
++    memory = torch.cat(mem_chunks, dim=0) if len(mem_chunks) > 1 else mem_chunks[0]
++
++    span_keys = tag_keys = trims = None
++    if need_span_key or need_tag_key or need_trim:
++        sk_chunks: list[torch.Tensor] = []
++        tk_chunks: list[torch.Tensor] = []
++        tr_chunks: list[torch.Tensor] = []
++        for pos in range(start, stop, tile_tokens):
++            end_pos = min(stop, pos + tile_tokens)
++            normed = head.token_norm(hidden[pos:end_pos].float())
++            if need_span_key:
++                sk_chunks.append(head.span_key(normed))
++            if need_tag_key:
++                tk_chunks.append(head.tag_key(normed))
++            if need_trim:
++                tr_chunks.append(head.trim(normed))
++        if need_span_key:
++            span_keys = torch.cat(sk_chunks, dim=0) if len(sk_chunks) > 1 else sk_chunks[0]
++        if need_tag_key:
++            tag_keys = torch.cat(tk_chunks, dim=0) if len(tk_chunks) > 1 else tk_chunks[0]
++        if need_trim:
++            trims = torch.cat(tr_chunks, dim=0) if len(tr_chunks) > 1 else tr_chunks[0]
++
++    return memory, span_keys, tag_keys, trims
++
++
++def _precompute_router_kv(
++    head: Any,
++    memory: torch.Tensor,
++) -> list[tuple[torch.Tensor, torch.Tensor]]:
++    """Precompute `(K_mem, V_mem)` in BF16 `[1, nhead, stop, head_dim]` ONCE for both
++    `head.route` and `head.answer_slot_states` instead of re-projecting `[stop, 1024]`
++    across every layer and slot-routing chunk.
++    """
++    F = torch.nn.functional
++    stop = memory.shape[0]
++    kv_per_layer: list[tuple[torch.Tensor, torch.Tensor]] = []
++    for layer in head.route_layers:
++        mha = layer.multihead_attn
++        nhead = mha.num_heads
++        hdim = mha.embed_dim // nhead
++        _, w_k, w_v = mha.in_proj_weight.chunk(3, dim=0)
++        if mha.in_proj_bias is not None:
++            _, b_k, b_v = mha.in_proj_bias.chunk(3, dim=0)
++        else:
++            b_k = b_v = None
++        k_mem = F.linear(memory, w_k, b_k).view(1, stop, nhead, hdim).transpose(1, 2).to(torch.bfloat16).contiguous()
++        v_mem = F.linear(memory, w_v, b_v).view(1, stop, nhead, hdim).transpose(1, 2).to(torch.bfloat16).contiguous()
++        kv_per_layer.append((k_mem, v_mem))
++    return kv_per_layer
++
++
++def _run_router_layers(
++    head: Any,
++    queries: torch.Tensor,
++    kv_per_layer: list[tuple[torch.Tensor, torch.Tensor]],
++    padding_mask: torch.Tensor | None = None,
++) -> torch.Tensor:
++    """Execute `head.route_layers` (`norm_first=True` `TransformerDecoderLayer`) using
++    FlashAttention/cuDNN BF16 SDPA on precomputed `(K_mem, V_mem)`.
++    `queries`: `float32[B, Q, D]`, `padding_mask`: `bool[B, Q]` (`True` = padded/ignored).
++    """
++    F = torch.nn.functional
++    B, Q, D = queries.shape
++    sa_mask = None
++    if padding_mask is not None:
++        # In F.scaled_dot_product_attention, bool mask True = keep/attend, False = mask out
++        sa_mask = (~padding_mask)[:, None, None, :]
++
++    x = queries
++    for layer, (k_mem, v_mem) in zip(head.route_layers, kv_per_layer):
++        # 1. Self-attention block (Q is tiny: <= 81, keep exact FP32 or TF32)
++        sa = layer.self_attn
++        nhead = sa.num_heads
++        hdim = D // nhead
++        x_norm = layer.norm1(x)
++        qkv = F.linear(x_norm, sa.in_proj_weight, sa.in_proj_bias)
++        q_s, k_s, v_s = qkv.chunk(3, dim=-1)
++        q_s = q_s.view(B, Q, nhead, hdim).transpose(1, 2)
++        k_s = k_s.view(B, Q, nhead, hdim).transpose(1, 2)
++        v_s = v_s.view(B, Q, nhead, hdim).transpose(1, 2)
++        sa_out = F.scaled_dot_product_attention(q_s, k_s, v_s, attn_mask=sa_mask)
++        sa_out = sa_out.transpose(1, 2).reshape(B, Q, D)
++        x = x + F.linear(sa_out, sa.out_proj.weight, sa.out_proj.bias)
++
++        # 2. Cross-attention block over precomputed document memory (up to 65K tokens -> BF16 Tensor Core SDPA!)
++        mha = layer.multihead_attn
++        w_q = mha.in_proj_weight[:D]
++        b_q = mha.in_proj_bias[:D] if mha.in_proj_bias is not None else None
++        x_norm2 = layer.norm2(x)
++        q_c = F.linear(x_norm2, w_q, b_q).view(B, Q, nhead, hdim).transpose(1, 2).to(torch.bfloat16)
++        ca_out = F.scaled_dot_product_attention(
++            q_c,
++            k_mem.expand(B, -1, -1, -1),
++            v_mem.expand(B, -1, -1, -1),
++        )
++        ca_out = ca_out.to(torch.float32).transpose(1, 2).reshape(B, Q, D)
++        x = x + F.linear(ca_out, mha.out_proj.weight, mha.out_proj.bias)
++
++        # 3. Feedforward block
++        x_norm3 = layer.norm3(x)
++        ff = layer.linear2(F.gelu(layer.linear1(x_norm3)))
++        x = x + ff
++
++    return x
++
++
++@torch.inference_mode()
++def fast_forward_lexical(
++    head: Any,
++    hidden: torch.Tensor,
++    start: int,
++    stop: int,
++    views: dict[str, torch.Tensor],
++    cm_module: Any,
++) -> tuple[dict[str, Any], list[tuple[torch.Tensor, torch.Tensor]]]:
++    """Drop-in replacement for `ClairicHead.forward_lexical` returning `(output, kv_per_layer)`
++    so `answer_slot_states` reuses the already-projected document KV tensors.
++    """
++    LIST_KINDS = cm_module.LIST_KINDS
++    ROUTE_KINDS = cm_module.ROUTE_KINDS
++    TRIM_CLASSES = cm_module.TRIM_CLASSES
++    NUMBER_GROUPS = cm_module.NUMBER_GROUPS
++    GROUP_CLASSES = cm_module.GROUP_CLASSES
++
++    with torch.autocast(device_type=hidden.device.type, enabled=False):
++        queries = views["query_positions"]
++        item_kinds = [kind for kind in LIST_KINDS if views[f"{kind}_rows"].shape[0]]
++        positions = torch.cat(
++            [queries] + [views[f"{kind}_items"].flatten() for kind in item_kinds]
++        )
++        kinds = torch.zeros(positions.shape[0], dtype=torch.long, device=positions.device)
++        for index, group in enumerate(ROUTE_KINDS):
++            kinds[views[f"{group}_rows"]] = index
++        offset = queries.shape[0]
++        for kind in item_kinds:
++            size = views[f"{kind}_items"].numel()
++            kinds[offset : offset + size] = len(ROUTE_KINDS) + LIST_KINDS.index(kind)
++            offset += size
++
++        pointed = head.number_pointer and views["number_rows"].shape[0] > 0
++        need_span_key = bool(pointed or views["text_rows"].shape[0])
++        need_tag_key = bool(views["tags_rows"].shape[0])
++        need_trim = bool(head.span_trim and (views["text_rows"].shape[0] or views["tags_rows"].shape[0]))
++
++        memory, span_keys, tag_keys, trims = _tiled_token_projections(
++            head, hidden, start, stop, need_span_key, need_tag_key, need_trim
++        )
++        kv_per_layer = _precompute_router_kv(head, memory)
++
++        raw = hidden[positions].float()
++        normed_raw = head.norm(raw)
++        q_in = (normed_raw @ head.route_in.weight.t() + head.kind_embedding(kinds)).unsqueeze(0)
++        routed_seq = _run_router_layers(head, q_in, kv_per_layer)
++        routed = head.route_norm(routed_seq[0])
++        gated = torch.sigmoid(head.route_gate) * head.route_out(routed)
++
++        states = normed_raw + gated
++        count = queries.shape[0]
++        output: dict[str, Any] = {"null": head.null(states[:count]).squeeze(-1)}
++        field_states, field_raw, field_routed = states[:count], raw[:count], routed[:count]
++
++        if trims is not None:
++            output["trim"] = trims.view(-1, 2, TRIM_CLASSES)
++
++        scale = 1.0 / math.sqrt(head.pointer_width)
++        key_start = key_end = None
++        if span_keys is not None:
++            key_start, key_end = span_keys.split(head.pointer_width, dim=-1)
++
++        if pointed and key_start is not None and key_end is not None:
++            number_states = field_states[views["number_rows"]]
++            query_start, query_end = head.copy_query(number_states).split(head.pointer_width, dim=-1)
++            s_logits = (query_start @ key_start.transpose(0, 1)) * scale
++            e_logits = (query_end @ key_end.transpose(0, 1)) * scale
++            best_idx, best_prob = fused_span_argmax_prob(s_logits, e_logits, head.length_bias)
++            output["_fast_number_copy_best"] = best_idx.float()
++            output["_fast_number_copy_prob"] = best_prob
++            output["number_copy_gate"] = head.copy_gate(number_states).squeeze(-1)
++
++        if views["text_rows"].shape[0] and key_start is not None and key_end is not None:
++            query_start, query_end = head.span_query(field_states[views["text_rows"]]).split(
++                head.pointer_width, dim=-1
++            )
++            s_logits = (query_start @ key_start.transpose(0, 1)) * scale
++            e_logits = (query_end @ key_end.transpose(0, 1)) * scale
++            best_idx, best_prob = fused_span_argmax_prob(s_logits, e_logits, head.length_bias)
++            output["_fast_text_best"] = best_idx.float()
++            output["_fast_text_prob"] = best_prob
++
++        if views["tags_rows"].shape[0] and tag_keys is not None:
++            query_begin, query_inside = head.tag_query(field_states[views["tags_rows"]]).split(
++                head.pointer_width, dim=-1
++            )
++            begin = query_begin @ tag_keys.transpose(0, 1) * scale + head.tag_bias[0]
++            inside = query_inside @ tag_keys.transpose(0, 1) * scale + head.tag_bias[1]
++            output["tags"] = torch.stack([torch.zeros_like(begin), begin, inside], dim=-1)
++
++        typed_rows = [views[f"{group}_rows"] for group in ("number", "date", "time")]
++        if any(rows.shape[0] for rows in typed_rows):
++            selected = torch.cat(typed_rows)
++            typed = head.typed_outputs(
++                field_raw[selected], field_states[selected], field_routed[selected]
++            )
++            off = 0
++            for group, rows in zip(("number", "date", "time"), typed_rows):
++                if rows.shape[0]:
++                    output[group] = typed[group][off : off + rows.shape[0]]
++                off += rows.shape[0]
++            if "number" in output:
++                output["number"] = cm_module.apply_prefix(output["number"], views, "number")
++                if head.number_groups:
++                    output["number_groups"] = head.group_scores(field_states[views["number_rows"]])
++
++        if views["estimate_rows"].shape[0]:
++            estimate_rows = views["estimate_rows"]
++            estimate_states = field_states[estimate_rows]
++            output["estimate"] = head.bins(estimate_states)
++            output["estimate_offset"] = head.offset(estimate_states)
++            output["estimate_overflow"] = head.overflow(estimate_states)
++            if head.estimate_lexical:
++                number_logits = head.typed_outputs(
++                    field_raw[estimate_rows], estimate_states, field_routed[estimate_rows]
++                )["number"]
++                output["estimate_number_raw"] = cm_module.apply_prefix(number_logits, views, "estimate")
++                output["estimate_number"] = cm_module.apply_prefix(
++                    cm_module.temper_number(number_logits, head.estimate_spread(estimate_states)),
++                    views,
++                    "estimate",
++                )
++                output["estimate_gate"] = head.estimate_gate(estimate_states).squeeze(-1)
++
++        off = count
++        for kind in item_kinds:
++            shape = views[f"{kind}_items"].shape
++            size = shape[0] * shape[1]
++            item_states = states[off : off + size]
++            item_raw = raw[off : off + size]
++            item_routed = routed[off : off + size]
++            off += size
++            output[f"{kind}_end"] = head.item_end(item_states).squeeze(-1).view(shape)
++            group = "number" if kind == "number_list" else "date"
++            output[kind] = head.typed_outputs(item_raw, item_states, item_routed)[group].view(*shape, -1)
++            if kind == "number_list" and head.number_groups:
++                output["number_list_groups"] = head.group_scores(item_states).view(
++                    *shape, NUMBER_GROUPS, GROUP_CLASSES
++                )
++    return output, kv_per_layer
++
++
++def _fast_answer_slot_states(
++    head: Any,
++    hidden: torch.Tensor,
++    field_queries: torch.Tensor,
++    kinds: torch.Tensor,
++    positions: torch.Tensor,
++    lengths: torch.Tensor,
++    kv_per_layer: list[tuple[torch.Tensor, torch.Tensor]],
++) -> torch.Tensor:
++    """Batched single-shot `answer_slot_states` reusing `kv_per_layer` with Flash/cuDNN SDPA."""
++    raw = hidden[positions]
++    if not positions.shape[0]:
++        return raw
++    width = positions.shape[1]
++    with torch.autocast(device_type=hidden.device.type, enabled=False):
++        query_positions = torch.cat([field_queries[:, None], positions], dim=1)
++        padding = torch.arange(width + 1, device=hidden.device)[None, :] > lengths[:, None]
++        queries = head.route_in(head.norm(hidden[query_positions].float()))
++        queries = queries + head.kind_embedding(kinds)[:, None, :]
++        routed = _run_router_layers(head, queries, kv_per_layer, padding_mask=padding)
++        evidence = head.route_out(head.route_norm(routed[:, 1:]))
++        scale = head.slot_route_scale[kinds].tanh()[:, None, None]
++        corrected = raw.float() + scale * torch.sigmoid(head.route_gate) * evidence
++        indices = torch.minimum(
++            torch.arange(width, device=hidden.device)[None, :],
++            lengths[:, None] - 1,
++        )
++        gathered = corrected.gather(1, indices[..., None].expand(-1, -1, corrected.shape[-1]))
++    return gathered.to(hidden.dtype)
++
++
++def fast_compact_output(output: dict[str, Any], cm_module: Any) -> torch.Tensor:
++    """Matches `cm.compact_output` wire format exactly while consuming pre-reduced span outputs."""
++    parts = [output["null"].float().flatten()]
++    if "_fast_text_best" in output:
++        parts += [output["_fast_text_best"].flatten(), output["_fast_text_prob"].flatten()]
++    elif "text" in output:
++        scores = output["text"].float().flatten(1)
++        parts += [scores.argmax(dim=1).float(), torch.softmax(scores, dim=1).amax(dim=1)]
++
++    if "tags" in output:
++        tag_log = torch.log_softmax(output["tags"].float(), dim=-1)
++        parts.append(tag_log.argmax(dim=-1).float().flatten())
++        parts.append(tag_log.amax(dim=-1).sum(dim=-1))
++    if "trim" in output:
++        parts.append(output["trim"].argmax(dim=-1).float().flatten())
++
++    if "_fast_number_copy_best" in output:
++        parts += [
++            output["_fast_number_copy_best"].flatten(),
++            output["_fast_number_copy_prob"].flatten(),
++        ]
++    elif "number_copy" in output:
++        scores = output["number_copy"].float().flatten(1)
++        parts += [scores.argmax(dim=1).float(), torch.softmax(scores, dim=1).amax(dim=1)]
++
++    parts += [output[key].float().flatten() for key in cm_module.COMPACT_KEYS if key in output]
++    if "slot_ids" in output:
++        parts += [
++            output["slot_ids"].float().flatten(),
++            output["slot_log_probs"].float().flatten(),
++        ]
++    return torch.cat(parts)
++
++
++@torch.inference_mode()
++def fast_read_layout_gpu_only(
++    head: Any,
++    states: torch.Tensor,
++    layout: list[int],
++    num_tokens: int,
++    output_weight: torch.Tensor,
++    cm_module: Any,
++) -> torch.Tensor:
++    """Execute the complete GPU portion of `ClairicHead` from a serialized `prediction_layout`."""
++    prev_tf32 = torch.backends.cuda.matmul.allow_tf32
++    torch.backends.cuda.matmul.allow_tf32 = True
++    try:
++        start, length, kinds, queries, items, slot_fields, slots = cm_module.parse_prediction_layout(
++            layout,
++            num_tokens,
++            with_slots=True,
++        )
++        views = cm_module.prediction_views(kinds, queries, items, states.device)
++        kv_per_layer = None
++        if head.readout == "lexical":
++            output, kv_per_layer = fast_forward_lexical(
++                head, states, start, start + length, views, cm_module
++            )
++        else:
++            output = head.forward_states(states, start, start + length, views)
++
++        if slots:
++            width = max(map(len, slots))
++            positions = torch.tensor(
++                [row + [row[-1]] * (width - len(row)) for row in slots],
++                dtype=torch.long,
++                device=states.device,
++            )
++            if head.answer_slot_routing:
++                field_queries = views["query_positions"][slot_fields]
++                slot_kinds = torch.tensor(
++                    [
++                        cm_module.ROUTE_KINDS.index(
++                            "tags" if kinds[row] == "text_list" else kinds[row]
++                        )
++                        for row in slot_fields
++                    ],
++                    dtype=torch.long,
++                    device=states.device,
++                )
++                lengths = torch.tensor(
++                    [len(row) for row in slots], dtype=torch.long, device=states.device
++                )
++                if kv_per_layer is not None:
++                    slot_states = _fast_answer_slot_states(
++                        head, states, field_queries, slot_kinds, positions, lengths, kv_per_layer
++                    ).flatten(0, 1)
++                else:
++                    slot_states = head.answer_slot_states(
++                        states, field_queries, slot_kinds, positions, lengths, start + length
++                    ).flatten(0, 1)
++            else:
++                slot_states = states[positions.flatten()]
++            ids, logprobs = fast_read_slots(slot_states, output_weight)
++            output["slot_ids"] = ids.view(positions.shape)
++            output["slot_log_probs"] = logprobs.view(positions.shape)
++
++        return fast_compact_output(output, cm_module)
++    finally:
++        torch.backends.cuda.matmul.allow_tf32 = prev_tf32
++
++
++@torch.inference_mode()
++def fast_read_record_gpu_only(
++    head: Any,
++    states: torch.Tensor,
++    item: Any,
++    output_weight: torch.Tensor,
++    cm_module: Any,
++) -> torch.Tensor:
++    """Execute the complete GPU portion of `ClairicHead` and return compact FP32 vector on GPU."""
++    return fast_read_layout_gpu_only(
++        head, states, cm_module.prediction_layout(item), len(item.input_ids), output_weight, cm_module
++    )
++
++
++@torch.inference_mode()
++def fast_read_record_decoded(
++    head: Any,
++    states: torch.Tensor,
++    item: Any,
++    output_weight: torch.Tensor,
++    tokenizer: Any,
++    cm_module: Any,
++) -> dict[str, dict[str, Any]]:
++    """Run optimized `ClairicHead` on `[seq_len, 5120]` hidden states + CPU decode."""
++    compact = fast_read_record_gpu_only(head, states, item, output_weight, cm_module).cpu()
++    expanded = cm_module.expand_output(
++        compact,
++        item,
++        bins=head.bins.out_features,
++        estimate_lexical=head.estimate_lexical,
++        span_trim=head.span_trim,
++        number_groups=head.number_groups,
++        number_pointer=head.number_pointer,
++    )
++    return cm_module.decode_record(expanded, item, tokenizer)
++# -----------------------------------------------------------------------------
++# 5. SGLang LogitsProcessor & Sampler Integration Entrypoints
++# -----------------------------------------------------------------------------
++
++import json
++import os
++import sys
++import time
++from pathlib import Path
++
++CLAIRIC_MAGIC_HI = 248319
++CLAIRIC_MAGIC_LO = 248318
++CLAIRIC_TAG_BASE = 240000
++CLAIRIC_PENDING_TTL_SECONDS = 120.0
++
++_HEAD_STATE: dict[str, Any] = {
++    "initialized": False,
++    "head": None,
++    "cm": None,
++    "fallback_lm_weight": None,
++    "pending_chunks": {},
++}
++
++
++def decode_clairic_slot_tag(tids: Any) -> int | None:
++    if (
++        isinstance(tids, list)
++        and len(tids) == 4
++        and tids[0] == CLAIRIC_MAGIC_HI
++        and tids[1] == CLAIRIC_MAGIC_LO
++    ):
++        return int(tids[2]) * CLAIRIC_TAG_BASE + int(tids[3])
++    return None
++
++
++def _is_tp_rank_zero() -> bool:
++    try:
++        from sglang.srt.runtime_context import get_parallel
++
++        return int(get_parallel().tp_rank) == 0
++    except Exception:
++        return True
++
++
++def _evict_stale_pending(pending: dict[int, tuple[list[torch.Tensor], float]], now: float) -> None:
++    if not pending:
++        return
++    stale = [
++        tag
++        for tag, (_, created) in pending.items()
++        if (now - created) > CLAIRIC_PENDING_TTL_SECONDS
++        or not Path(f"/dev/shm/clairic_head_{tag}.json").exists()
++    ]
++    for tag in stale:
++        pending.pop(tag, None)
++
++
++def _ensure_clairic_head(device: torch.device, lm_head: Any) -> None:
++    if _HEAD_STATE["initialized"]:
++        return
++    head_dir_str = os.environ.get("CLAIRIC_HEAD_DIR", "")
++    if not head_dir_str:
++        raise RuntimeError(
++            "CLAIRIC_HEAD_DIR must point to a directory containing clair_head.safetensors and clairic_runtime"
++        )
++    head_dir = Path(head_dir_str).resolve()
++    if str(head_dir) not in sys.path:
++        sys.path.insert(0, str(head_dir))
++
++    from safetensors import safe_open
++    from transformers import AutoTokenizer
++    from clairic_runtime import model as cm
++    from clairic_runtime.readout import load_head
++
++    tokenizer = AutoTokenizer.from_pretrained(head_dir, local_files_only=True)
++    head = load_head(head_dir, match_bfloat16=True).to(device).eval()
++
++    w = getattr(lm_head, "weight", None)
++    if (
++        w is not None
++        and w.dtype == torch.bfloat16
++        and w.ndim == 2
++        and w.shape[1] == head.config["hidden_size"]
++    ):
++        lm_w_bf16 = w
++    else:
++        shard_name = "model-00018-of-00018.safetensors"
++        idx_file = head_dir / "model.safetensors.index.json"
++        if idx_file.exists():
++            wmap = json.loads(idx_file.read_text()).get("weight_map", {})
++            shard_name = wmap.get("lm_head.weight", shard_name)
++        with safe_open(head_dir / shard_name, framework="pt", device=str(device)) as f:
++            lm_w_bf16 = f.get_tensor("lm_head.weight")
++        _HEAD_STATE["fallback_lm_weight"] = lm_w_bf16
++
++    head.set_lexical_rows(tokenizer, lm_w_bf16)
++    _HEAD_STATE["head"] = head
++    _HEAD_STATE["cm"] = cm
++    _HEAD_STATE["initialized"] = True
++
++
++def maybe_run_extend(
++    hidden_states: torch.Tensor,
++    lm_head: Any,
++    logits_metadata: Any,
++) -> None:
++    """Intercept tagged Clairic `read_typed` extend passes on TP rank 0 and materialize compact readout vectors."""
++    now = time.monotonic()
++    _evict_stale_pending(_HEAD_STATE["pending_chunks"], now)
++
++    if not (
++        _is_tp_rank_zero()
++        and hasattr(logits_metadata, "forward_mode")
++        and logits_metadata.forward_mode.is_extend()
++        and not logits_metadata.forward_mode.is_target_verify()
++        and not getattr(logits_metadata.forward_mode, "is_draft_extend", lambda: False)()
++        and not getattr(logits_metadata.forward_mode, "is_draft_extend_v2", lambda: False)()
++        and getattr(logits_metadata, "token_ids_logprobs", None)
++        and getattr(logits_metadata, "extend_seq_lens_cpu", None)
++    ):
++        return
++
++    tids_list = logits_metadata.token_ids_logprobs
++    seq_lens = logits_metadata.extend_seq_lens_cpu
++    if not any(decode_clairic_slot_tag(t) is not None for t in tids_list):
++        return
++
++    _ensure_clairic_head(hidden_states.device, lm_head)
++    offset = 0
++    for ext_len, tids in zip(seq_lens, tids_list):
++        slot_tag = decode_clairic_slot_tag(tids)
++        if slot_tag is not None:
++            req_path = Path(f"/dev/shm/clairic_head_{slot_tag}.json")
++            if req_path.exists():
++                layout = json.loads(req_path.read_text())
++                expected_tokens = int(layout[0])
++                chunk = hidden_states[offset : offset + ext_len].detach().clone()
++                entry = _HEAD_STATE["pending_chunks"].get(slot_tag)
++                if entry is None:
++                    chunks = [chunk]
++                    _HEAD_STATE["pending_chunks"][slot_tag] = (chunks, now)
++                else:
++                    chunks = entry[0]
++                    chunks.append(chunk)
++                if sum(c.shape[0] for c in chunks) >= expected_tokens:
++                    full_hidden = (
++                        chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
++                    )[:expected_tokens]
++                    _HEAD_STATE["pending_chunks"].pop(slot_tag, None)
++                    lm_w = (
++                        _HEAD_STATE["fallback_lm_weight"]
++                        if _HEAD_STATE["fallback_lm_weight"] is not None
++                        else lm_head.weight
++                    )
++                    compact = fast_read_layout_gpu_only(
++                        _HEAD_STATE["head"],
++                        full_hidden,
++                        layout,
++                        expected_tokens,
++                        lm_w,
++                        _HEAD_STATE["cm"],
++                    ).cpu()
++                    tmp_out = Path(f"/dev/shm/clairic_head_{slot_tag}.pt.tmp")
++                    final_out = Path(f"/dev/shm/clairic_head_{slot_tag}.pt")
++                    torch.save(compact, tmp_out)
++                    tmp_out.replace(final_out)
++        offset += ext_len
+diff --git a/python/sglang/srt/layers/logits_processor.py b/python/sglang/srt/layers/logits_processor.py
+index a70ce5f7..ea17df57 100644
+--- a/python/sglang/srt/layers/logits_processor.py
++++ b/python/sglang/srt/layers/logits_processor.py
+@@ -89,6 +89,10 @@ if TYPE_CHECKING:
+ 
+ logger = logging.getLogger(__name__)
+ 
++_CLAIRIC_HEAD_ENABLED = bool(os.environ.get("CLAIRIC_HEAD_DIR"))
++if _CLAIRIC_HEAD_ENABLED:
++    from sglang.srt.layers import clairic_sm120 as _clairic_sm120
++
+ _is_npu = is_npu()
+ _is_cpu = is_cpu()
+ # On gfx1250, torch.mm for a bf16 lm_head is slower than aiter's GEMM.
+@@ -708,6 +712,9 @@ class LogitsProcessor(nn.Module):
+             forward_mode=logits_metadata.forward_mode,
+         )
+ 
++        if _CLAIRIC_HEAD_ENABLED:
++            _clairic_sm120.maybe_run_extend(hidden_states, lm_head, logits_metadata)
++
+         if self.expected_aux_hidden_states is not None:
+             self._check_aux_hidden_states(
+                 aux_hidden_states, hidden_states, logits_metadata
