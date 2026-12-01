@@ -15,6 +15,15 @@ func Test(t *testing.T) {
 		testhelpers.TestCommandSucceeds(t, ctx, image, nil, "python3", "-m", "clairic_server.cli", "--help")
 	})
 
+	t.Run("clairic_server passes --sleep-on-idle to SGLang only when set", func(t *testing.T) {
+		testhelpers.TestCommandSucceeds(t, ctx, image, nil, "python3", "-c", `
+from clairic_server.cli import build_parser
+required = ["--model-path", "m", "--runtime-archive", "r", "--port", "1", "--pool-size", "1", "--max-length", "1"]
+assert vars(build_parser().parse_args(required + ["--sleep-on-idle"]))["sleep_on_idle"] is True
+assert "sleep_on_idle" not in vars(build_parser().parse_args(required))
+`)
+	})
+
 	t.Run("Server, patched SGLang layers and pypdfium2 import", func(t *testing.T) {
 		testhelpers.TestCommandSucceeds(t, ctx, image, nil, "python3", "-c", "import clairic_server.engine, sglang.srt.layers.host_embedding, sglang.srt.layers.clairic_sm120, pypdfium2")
 	})

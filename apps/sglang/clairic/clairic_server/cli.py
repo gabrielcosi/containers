@@ -40,6 +40,7 @@ def build_parser() -> argparse.ArgumentParser:
     engine.add_argument("--chunked-prefill-size", type=int, default=argparse.SUPPRESS)
     engine.add_argument("--mamba-ssm-dtype", default=argparse.SUPPRESS)
     engine.add_argument("--disable-prefill-cuda-graph", action="store_true", default=argparse.SUPPRESS)
+    engine.add_argument("--sleep-on-idle", action="store_true", default=argparse.SUPPRESS)
     return p
 
 
