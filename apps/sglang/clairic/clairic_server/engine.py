@@ -89,7 +89,7 @@ class SGLangClairicEngine:
             model_path=str(model_dir),
             dtype="bfloat16",
             log_level="warning",
-            **engine_kwargs,
+            **{**engine_kwargs, "enable_metrics": True},
         )
         return cls(sgl_engine, head_config, tokenizer)
 
@@ -349,8 +349,9 @@ class ClairicConcurrentService:
 
 
 def create_fastapi_app(service: ClairicConcurrentService) -> Any:
-    """Create a production ASGI HTTP application exposing `/v1/extract`, `/systemone`, `/health`, and `/idle`."""
+    """Create a production ASGI HTTP application exposing `/v1/extract`, `/systemone`, `/health`, `/idle`, and `/metrics`."""
     from fastapi import FastAPI, HTTPException, Response
+    from sglang.srt.entrypoints.server_utils import add_prometheus_middleware
 
     app = FastAPI(title="Clairic server")
 
@@ -381,4 +382,5 @@ def create_fastapi_app(service: ClairicConcurrentService) -> Any:
         except ClairInferenceError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
+    add_prometheus_middleware(app)
     return app
