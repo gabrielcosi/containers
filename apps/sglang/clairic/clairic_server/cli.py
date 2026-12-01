@@ -9,81 +9,37 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-import uvicorn
-
-from clairic_server.engine import ClairicConcurrentService, create_fastapi_app
+SERVER_ARGS = {"model_path", "runtime_archive", "port", "pool_size", "max_length"}
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="clairic-server",
-        description="Serve a Cloudflare Clairic checkpoint on SGLang.",
+        description="Serve Cloudflare's clairic-flash checkpoint on SGLang.",
     )
+    p.add_argument("--model-path", required=True, help="Directory holding the model weights and Clairic head.")
     p.add_argument(
-        "--model-path",
+        "--runtime-archive",
         required=True,
-        help="Local directory or Hugging Face snapshot path containing model weights and Clairic runtime sidecars.",
+        help="Tar archive holding clairic_runtime and clairic_model.py, unpacked to a temporary directory at startup.",
     )
-    p.add_argument(
-        "--head-source-path",
-        default=None,
-        help="Optional directory providing clair_head.safetensors, BF16 lm_head.weight, and clairic_runtime (defaults to --model-path).",
-    )
-    p.add_argument("--host", default="0.0.0.0", help="HTTP bind address.")
-    p.add_argument("--port", type=int, default=8000, help="HTTP bind port.")
+    p.add_argument("--port", type=int, required=True, help="HTTP bind port.")
     p.add_argument(
         "--pool-size",
         type=int,
-        default=24,
+        required=True,
         help="Requests served at once; each takes one frontend slot on the shared engine.",
     )
-    p.add_argument("--dtype", default="bfloat16", help="SGLang model dtype.")
-    p.add_argument("--quantization", default=None, help="Optional explicit SGLang quantization override.")
-    p.add_argument(
-        "--kv-cache-dtype",
-        default="auto",
-        help="KV cache dtype.",
-    )
-    p.add_argument(
-        "--mem-fraction-static",
-        type=float,
-        default=0.80,
-        help="Fraction of GPU memory SGLang reserves for weights and caches.",
-    )
-    p.add_argument(
-        "--max-mamba-cache-size",
-        type=int,
-        default=180,
-        help="Gated DeltaNet state slots; a running request with the radix cache uses five.",
-    )
-    p.add_argument(
-        "--max-running-requests",
-        type=int,
-        default=48,
-        help="Maximum concurrent GPU sequences scheduled per continuous-batching step.",
-    )
-    p.add_argument("--context-length", type=int, default=65536, help="Maximum context length in tokens.")
-    p.add_argument(
-        "--chunked-prefill-size",
-        type=int,
-        default=16384,
-        help="Maximum prefill tokens processed per scheduling chunk.",
-    )
-    p.add_argument(
-        "--disable-radix-cache",
-        action="store_true",
-        help="Disable the radix prefix cache.",
-    )
-    p.add_argument("--disable-prefix-warmup", action="store_true", help="Disable intra-request shared prefix pre-warming.")
-    p.add_argument("--max-length", type=int, default=65_273, help="Longest accepted request in tokens; keep it below --context-length.")
-    p.add_argument("--max-total-tokens", type=int, default=None, help="KV cache size in tokens.")
-    p.add_argument("--mamba-ssm-dtype", default=None, help="Gated DeltaNet recurrent state dtype.")
-    p.add_argument("--disable-prefill-cuda-graph", action="store_true", help="Run prefill without CUDA graphs.")
-    p.add_argument(
-        "--runtime-archive",
-        default=None,
-        help="Tar archive holding clairic_runtime and clairic_model.py, unpacked to a temporary directory at startup.",
-    )
+    p.add_argument("--max-length", type=int, required=True, help="Longest accepted request in tokens; keep it below --context-length.")
+    engine = p.add_argument_group("SGLang engine", "Passed to sglang.Engine; SGLang's defaults apply when omitted.")
+    engine.add_argument("--mem-fraction-static", type=float, default=argparse.SUPPRESS)
+    engine.add_argument("--max-mamba-cache-size", type=int, default=argparse.SUPPRESS)
+    engine.add_argument("--max-running-requests", type=int, default=argparse.SUPPRESS)
+    engine.add_argument("--max-total-tokens", type=int, default=argparse.SUPPRESS)
+    engine.add_argument("--context-length", type=int, default=argparse.SUPPRESS)
+    engine.add_argument("--chunked-prefill-size", type=int, default=argparse.SUPPRESS)
+    engine.add_argument("--mamba-ssm-dtype", default=argparse.SUPPRESS)
+    engine.add_argument("--disable-prefill-cuda-graph", action="store_true", default=argparse.SUPPRESS)
     return p
 
 
@@ -98,40 +54,22 @@ def unpack_runtime(archive: str) -> None:
 
 
 def main() -> None:
-    args = build_parser().parse_args()
-    if args.runtime_archive:
-        unpack_runtime(args.runtime_archive)
-    model_dir = Path(args.model_path).resolve()
-    head_dir = Path(args.head_source_path).resolve() if args.head_source_path else model_dir
+    args = vars(build_parser().parse_args())
+    unpack_runtime(args["runtime_archive"])
+
+    import uvicorn
+
+    from clairic_server.engine import ClairicConcurrentService, create_fastapi_app
 
     service = ClairicConcurrentService.create(
-        model_dir,
-        head_source_path=head_dir,
-        pool_size=args.pool_size,
-        dtype=args.dtype,
-        quantization=args.quantization,
-        kv_cache_dtype=args.kv_cache_dtype,
-        mem_fraction_static=args.mem_fraction_static,
-        max_mamba_cache_size=args.max_mamba_cache_size,
-        max_running_requests=args.max_running_requests,
-        context_length=args.context_length,
-        chunked_prefill_size=args.chunked_prefill_size,
-        disable_radix_cache=args.disable_radix_cache,
-        enable_prefix_warmup=not (args.disable_prefix_warmup or args.disable_radix_cache),
-        disable_prefill_cuda_graph=args.disable_prefill_cuda_graph,
-        max_length=args.max_length,
-        extra_engine_kwargs={
-            k: v
-            for k, v in {
-                "max_total_tokens": args.max_total_tokens,
-                "mamba_ssm_dtype": args.mamba_ssm_dtype,
-            }.items()
-            if v is not None
-        },
+        Path(args["model_path"]).resolve(),
+        pool_size=args["pool_size"],
+        max_length=args["max_length"],
+        engine_kwargs={k: v for k, v in args.items() if k not in SERVER_ARGS},
     )
     app = create_fastapi_app(service)
     try:
-        uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+        uvicorn.run(app, host="0.0.0.0", port=args["port"], log_level="info")
     finally:
         service.close()
 

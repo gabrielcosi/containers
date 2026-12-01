@@ -14,8 +14,6 @@ import asyncio
 import itertools
 import json
 import os
-import sys
-import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Mapping
@@ -61,105 +59,39 @@ class SGLangClairicEngine:
         sgl_engine: Any,
         head_config: dict[str, Any],
         tokenizer: Any,
-        *,
-        enable_prefix_warmup: bool = True,
     ) -> None:
         self.sgl_engine = sgl_engine
         self.head_config = head_config
         self.tokenizer = tokenizer
-        self.backbone = None
-        self.head = None
-        self.device = torch.device("cuda")
         self.eos = int(tokenizer.convert_tokens_to_ids("<|im_end|>"))
-        self.enable_prefix_warmup = enable_prefix_warmup
 
         self._slot_counter = itertools.count(1000)
         self._warmed_prefixes: OrderedDict[tuple[Any, ...], bool] = OrderedDict()
         self._warmup_locks: dict[tuple[Any, ...], asyncio.Lock] = {}
         self.warmup_hits = 0
         self.warmup_runs = 0
-        self.read_typed_calls = 0
-        self.read_typed_compact_bytes_min = 0
-        self.read_typed_compact_bytes_max = 0
-        self.read_typed_compact_bytes_total = 0
 
     @classmethod
-    def load(
-        cls,
-        model_path: str | Path,
-        *,
-        head_source_path: str | Path | None = None,
-        dtype: str = "bfloat16",
-        quantization: str | None = None,
-        kv_cache_dtype: str = "auto",
-        mem_fraction_static: float = 0.80,
-        max_mamba_cache_size: int | None = 180,
-        max_running_requests: int | None = 48,
-        context_length: int = 65536,
-        chunked_prefill_size: int = 16384,
-        disable_prefill_cuda_graph: bool = False,
-        disable_radix_cache: bool = False,
-        speculative_algorithm: str | None = None,
-        speculative_num_steps: int | None = None,
-        speculative_eagle_topk: int | None = None,
-        speculative_num_draft_tokens: int | None = None,
-        enable_prefix_warmup: bool = True,
-        extra_engine_kwargs: dict[str, Any] | None = None,
-    ) -> SGLangClairicEngine:
+    def load(cls, model_dir: Path, engine_kwargs: dict[str, Any]) -> SGLangClairicEngine:
+        import importlib.util
+
         import sglang as sgl
         from transformers import AutoTokenizer
 
-        model_dir = Path(model_path).resolve()
-        head_dir = Path(head_source_path).resolve() if head_source_path else model_dir
-        import importlib.util
-
         if importlib.util.find_spec("sglang.srt.layers.clairic_sm120") is None:
             raise RuntimeError("SGLang lacks the clairic_sm120 readout hook")
-        # The scheduler process imports clairic_runtime from the head directory.
-        os.environ["CLAIRIC_HEAD_DIR"] = str(head_dir)
-        existing_py = os.environ.get("PYTHONPATH", "")
-        if str(head_dir) not in existing_py.split(":"):
-            os.environ["PYTHONPATH"] = f"{head_dir}:{existing_py}" if existing_py else str(head_dir)
+        # The scheduler's readout hook loads the head weights from here.
+        os.environ["CLAIRIC_HEAD_DIR"] = str(model_dir)
 
-        tokenizer = AutoTokenizer.from_pretrained(head_dir, local_files_only=True)
-        head_config = json.loads((head_dir / "clair_head_config.json").read_text())
-
-        engine_kwargs: dict[str, Any] = {
-            "model_path": str(model_dir),
-            "dtype": dtype,
-            "kv_cache_dtype": kv_cache_dtype,
-            "mem_fraction_static": mem_fraction_static,
-            "context_length": context_length,
-            "chunked_prefill_size": chunked_prefill_size,
-            "disable_prefill_cuda_graph": disable_prefill_cuda_graph,
-            "disable_radix_cache": disable_radix_cache,
-            "trust_remote_code": False,
-            "log_level": "warning",
-        }
-        if quantization is not None:
-            engine_kwargs["quantization"] = quantization
-        if max_mamba_cache_size is not None:
-            engine_kwargs["max_mamba_cache_size"] = max_mamba_cache_size
-        if max_running_requests is not None:
-            engine_kwargs["max_running_requests"] = max_running_requests
-        if speculative_algorithm is not None:
-            engine_kwargs["speculative_algorithm"] = speculative_algorithm
-            if speculative_num_steps is not None:
-                engine_kwargs["speculative_num_steps"] = speculative_num_steps
-            if speculative_eagle_topk is not None:
-                engine_kwargs["speculative_eagle_topk"] = speculative_eagle_topk
-            if speculative_num_draft_tokens is not None:
-                engine_kwargs["speculative_num_draft_tokens"] = speculative_num_draft_tokens
-        if extra_engine_kwargs:
-            engine_kwargs.update(extra_engine_kwargs)
-
-        sgl_engine = sgl.Engine(**engine_kwargs)
-        return cls(
-            sgl_engine,
-            head_config,
-            tokenizer,
-            enable_prefix_warmup=enable_prefix_warmup and (not disable_radix_cache),
+        tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+        head_config = json.loads((model_dir / "clair_head_config.json").read_text())
+        sgl_engine = sgl.Engine(
+            model_path=str(model_dir),
+            dtype="bfloat16",
+            log_level="warning",
+            **engine_kwargs,
         )
+        return cls(sgl_engine, head_config, tokenizer)
 
     def begin_request(self) -> None:
         return None
@@ -171,15 +103,15 @@ class SGLangClairicEngine:
         self,
         sequences: list[list[int]],
         media_list: list[Any],
-        salts: list[str] | None,
+        salts: list[str],
     ) -> None:
-        if not self.enable_prefix_warmup or len(sequences) < 2 or not salts:
+        if len(sequences) < 2:
             return
 
         groups: dict[tuple[str, str], list[int]] = {}
         for idx, seq in enumerate(sequences):
             salt = salts[idx]
-            mdig = _media_digest(media_list[idx] if media_list else None)
+            mdig = _media_digest(media_list[idx])
             groups.setdefault((salt, mdig), []).append(idx)
 
         warmup_coros = []
@@ -192,7 +124,7 @@ class SGLangClairicEngine:
             warm_len = min(len(prefix), min_len - 1)
             if warm_len < 128:
                 continue
-            sample_media = media_list[indices[0]] if media_list else None
+            sample_media = media_list[indices[0]]
             if sample_media:
                 # Never truncate inside `<|vision_start|>...<|vision_end|>`
                 last_vis_end = -1
@@ -251,69 +183,32 @@ class SGLangClairicEngine:
     async def async_generate(
         self,
         *,
-        input_ids: list[int] | list[list[int]],
-        image_data: Any = None,
-        sampling_params: dict[str, Any] | list[dict[str, Any]],
-        rid: Any = None,
-        cache_salt: str | list[str] | None = None,
-        return_logprob: bool = True,
-        logprob_start_len: int = -1,
-        token_ids_logprob: list[int] | None = None,
-        **kwargs: Any,
-    ) -> Any:
+        input_ids: list[list[int]],
+        image_data: list[Any],
+        sampling_params: list[dict[str, Any]],
+        rid: list[str],
+        cache_salt: list[str],
+        return_logprob: bool,
+        logprob_start_len: int,
+        token_ids_logprob: list[int],
+    ) -> list[Any]:
+        """Takes the batched keyword arguments `clairic_runtime.batch_completion` passes."""
         if not input_ids:
             return []
-        single = isinstance(input_ids[0], int)
-        sequences: list[list[int]] = [input_ids] if single else input_ids  # type: ignore[list-item]
-        size = len(sequences)
-        if size == 0:
-            return []
-
-        params_list = (
-            [sampling_params] * size
-            if isinstance(sampling_params, dict)
-            else list(sampling_params)
-        )
-        media_list = (
-            [image_data]
-            if single
-            else (list(image_data) if image_data is not None else [None] * size)
-        )
-        has_any_media = any(bool(m) for m in media_list)
-        rids_list = [rid] if single else (list(rid) if rid is not None else None)
-        salts_list = (
-            [cache_salt] * size
-            if isinstance(cache_salt, str)
-            else (list(cache_salt) if cache_salt is not None else None)
-        )
-
-        await self._maybe_warmup_prefixes(sequences, media_list, salts_list)
-
-        # Broadcast token_ids_logprob explicitly to List[List[int]] of length `size`
-        # so batch size N=1 or N=2 is never ambiguous with List[int].
-        per_seq_token_ids_lp = (
-            [list(token_ids_logprob) for _ in range(size)]
-            if token_ids_logprob is not None
-            else None
-        )
-
+        await self._maybe_warmup_prefixes(input_ids, image_data, cache_salt)
         gen_kwargs: dict[str, Any] = {
-            "input_ids": sequences,
-            "sampling_params": params_list,
+            "input_ids": input_ids,
+            "sampling_params": sampling_params,
+            "rid": rid,
+            "cache_salt": cache_salt,
             "return_logprob": return_logprob,
             "logprob_start_len": logprob_start_len,
+            # One list per sequence, so a batch of one is not read as a flat List[int].
+            "token_ids_logprob": [list(token_ids_logprob) for _ in input_ids],
         }
-        if has_any_media:
-            gen_kwargs["image_data"] = [m if m is not None else [] for m in media_list]
-        if rids_list is not None:
-            gen_kwargs["rid"] = rids_list
-        if per_seq_token_ids_lp is not None:
-            gen_kwargs["token_ids_logprob"] = per_seq_token_ids_lp
-        if salts_list is not None:
-            gen_kwargs["cache_salt"] = salts_list
-
-        outputs = await self.sgl_engine.async_generate(**gen_kwargs)
-        return outputs[0] if single else outputs
+        if any(image_data):
+            gen_kwargs["image_data"] = [m if m is not None else [] for m in image_data]
+        return await self.sgl_engine.async_generate(**gen_kwargs)
 
     async def read_typed(self, item: Any, media: Any = None) -> dict[str, dict[str, Any]]:
         from clairic_runtime import model as cm
@@ -349,21 +244,14 @@ class SGLangClairicEngine:
                     f"SGLang worker hook did not materialize ClairicHead output for tag {slot_tag}"
                 )
             compact = torch.load(out_path, map_location="cpu", weights_only=True)
-            c_bytes = int(compact.numel() * compact.element_size())
-            self.read_typed_calls += 1
-            self.read_typed_compact_bytes_total += c_bytes
-            if self.read_typed_compact_bytes_min == 0 or c_bytes < self.read_typed_compact_bytes_min:
-                self.read_typed_compact_bytes_min = c_bytes
-            if c_bytes > self.read_typed_compact_bytes_max:
-                self.read_typed_compact_bytes_max = c_bytes
             expanded = cm.expand_output(
                 compact,
                 item,
-                bins=int(self.head_config.get("bins", 256)),
-                estimate_lexical=bool(self.head_config.get("estimate_lexical", False)),
-                span_trim=bool(self.head_config.get("span_trim", False)),
-                number_groups=bool(self.head_config.get("number_groups", False)),
-                number_pointer=bool(self.head_config.get("number_pointer", False)),
+                bins=self.head_config["bins"],
+                estimate_lexical=self.head_config["estimate_lexical"],
+                span_trim=self.head_config["span_trim"],
+                number_groups=self.head_config["number_groups"],
+                number_pointer=self.head_config["number_pointer"],
             )
             return cm.decode_record(expanded, item, self.tokenizer)
         finally:
@@ -379,93 +267,59 @@ class SGLangClairicEngine:
 class ClairicConcurrentService:
     """Clairic frontend slots sharing one SGLang engine."""
 
-    def __init__(
-        self,
-        engine: SGLangClairicEngine,
-        slots: list[Any],
-        public_name: str = "clairic",
-        model_id: str = "clairic-27b",
-    ) -> None:
+    public_name = "clairic-flash"
+    _model_selectors = {public_name, f"@cf/cloudflare/{public_name}"}
+
+    def __init__(self, engine: SGLangClairicEngine, slots: list[Any]) -> None:
         self.engine = engine
         self.slots = slots
-        self.public_name = public_name
-        self._queue: asyncio.Queue[Any] | None = None
+        self._queue: asyncio.Queue[Any] = asyncio.Queue()
+        for slot in slots:
+            self._queue.put_nowait(slot)
         self.in_flight = 0
-        self._model_selectors = {
-            public_name,
-            model_id,
-            f"@cf/cloudflare/{public_name}",
-            f"@cf/cloudflare/{model_id}",
-        }
-
-    def _get_queue(self) -> asyncio.Queue[Any]:
-        if self._queue is None:
-            self._queue = asyncio.Queue()
-            for s in self.slots:
-                self._queue.put_nowait(s)
-        return self._queue
 
     @classmethod
     def create(
         cls,
-        model_path: str | Path,
+        model_dir: Path,
         *,
-        head_source_path: str | Path | None = None,
-        pool_size: int = 32,
-        max_length: int = 65_273,
-        **engine_kwargs: Any,
+        pool_size: int,
+        max_length: int,
+        engine_kwargs: dict[str, Any],
     ) -> ClairicConcurrentService:
         from transformers import AutoProcessor, AutoTokenizer
 
-        head_dir = Path(head_source_path).resolve() if head_source_path else Path(model_path).resolve()
-        if str(head_dir) not in sys.path:
-            sys.path.insert(0, str(head_dir))
-
         from clairic_runtime import model as cm
-        from clairic_runtime.backend import validate_eos
-        from clairic_runtime.large import Clairic27BModel, ClairicFlashModel
+        from clairic_runtime.backend import ClairicFlashModel, validate_eos
         from clairic_runtime.settings import RuntimeSettings
 
-        validate_eos(head_dir, AutoTokenizer.from_pretrained(head_dir, local_files_only=True))
-        engine = SGLangClairicEngine.load(
-            model_path,
-            head_source_path=head_dir,
-            **engine_kwargs,
-        )
-        head_config = engine.head_config
-        large = int(head_config["hidden_size"]) == 5120
-        model_id = "clairic-27b" if large else "clairic-flash"
-        implementation = Clairic27BModel if large else ClairicFlashModel
+        validate_eos(model_dir, AutoTokenizer.from_pretrained(model_dir, local_files_only=True))
+        engine = SGLangClairicEngine.load(model_dir, engine_kwargs)
         settings = RuntimeSettings(
-            model_path=str(head_dir),
+            model_path=str(model_dir),
             version="1",
-            model_id=model_id,
+            model_id=cls.public_name,
             max_length=max_length,
-            max_concurrency=1,  # 1 per isolated frontend slot preserves 27B list-gating & PO views!
+            max_concurrency=1,
         )
 
         # Instantiate a dedicated Rust tokenizer & processor per frontend slot so concurrent
         # slot._encoder worker threads share zero mutable tokenizer or image-processor state.
         slots = []
         for _ in range(pool_size):
-            slot_tokenizer = AutoTokenizer.from_pretrained(head_dir, local_files_only=True)
-            slot_processor = AutoProcessor.from_pretrained(head_dir, local_files_only=True)
+            slot_tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+            slot_processor = AutoProcessor.from_pretrained(model_dir, local_files_only=True)
             slot_processor.tokenizer = slot_tokenizer
             cm.configure_image_processor(slot_processor, 1600000)
             if getattr(slot_processor, "image_token_id", None) is None:
                 slot_processor.image_token_id = slot_tokenizer.convert_tokens_to_ids(
                     slot_processor.image_token
                 )
-            slot = implementation(
-                engine,
-                slot_tokenizer,
-                slot_processor,
-                settings,
-                head_config,
+            slots.append(
+                ClairicFlashModel(engine, slot_tokenizer, slot_processor, settings, engine.head_config)
             )
-            slots.append(slot)
 
-        return cls(engine, slots, public_name="clairic" if large else "clairic-flash", model_id=model_id)
+        return cls(engine, slots)
 
     async def predict_async(self, request: Mapping[str, Any] | Any) -> dict[str, Any]:
         from clairic_model import _request
@@ -479,13 +333,12 @@ class ClairicConcurrentService:
             )
         self.in_flight += 1
         try:
-            q = self._get_queue()
-            slot = await q.get()
+            slot = await self._queue.get()
             try:
                 output = await slot.predict_async(validated)
                 return serialize_response(validated, output, self.public_name)
             finally:
-                q.put_nowait(slot)
+                self._queue.put_nowait(slot)
         finally:
             self.in_flight -= 1
 
@@ -508,7 +361,6 @@ def create_fastapi_app(service: ClairicConcurrentService) -> Any:
             "model": service.public_name,
             "pool_size": len(service.slots),
             "prefix_warmup_runs": service.engine.warmup_runs,
-            "prefix_warmup_dedup_key_hits": service.engine.warmup_hits,
             "prefix_warmup_hits": service.engine.warmup_hits,
         }
 

@@ -13,13 +13,11 @@ index bb38705b..13dfa497 100644
      #    0 : sort files only; maximizes ordering but may reduce cross-rank I/O concurrency.
 diff --git a/python/sglang/srt/layers/host_embedding.py b/python/sglang/srt/layers/host_embedding.py
 new file mode 100644
-index 00000000..949f78e3
+index 00000000..a6e7dad1
 --- /dev/null
 +++ b/python/sglang/srt/layers/host_embedding.py
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,59 @@
 +"""Embedding tables kept in host memory and gathered by the GPU in place."""
-+
-+from typing import Optional
 +
 +import torch
 +import torch.nn.functional as F
@@ -52,12 +50,7 @@ index 00000000..949f78e3
 +    as the input embedding. Not sharded: every rank holds the whole table.
 +    """
 +
-+    def __init__(
-+        self,
-+        num_embeddings: int,
-+        embedding_dim: int,
-+        params_dtype: Optional[torch.dtype] = None,
-+    ):
++    def __init__(self, num_embeddings: int, embedding_dim: int):
 +        super().__init__()
 +        self.num_embeddings = num_embeddings
 +        self.org_vocab_size = num_embeddings
@@ -65,7 +58,7 @@ index 00000000..949f78e3
 +        table = torch.empty(
 +            num_embeddings,
 +            embedding_dim,
-+            dtype=params_dtype or torch.get_default_dtype(),
++            dtype=torch.get_default_dtype(),
 +            device="cpu",
 +        )
 +        # Registered in place: pin_memory() would round the size up to a power of two.
@@ -75,7 +68,6 @@ index 00000000..949f78e3
 +            raise RuntimeError(f"cudaHostRegister({nbytes} bytes) failed: {err}")
 +        self.weight = nn.Parameter(table, requires_grad=False)
 +        # Copies into the registered buffer in place, which device_weight aliases.
-+        self.weight_loader = default_weight_loader
 +        set_weight_attrs(self.weight, {"weight_loader": default_weight_loader})
 +        # Not a parameter or buffer, so module moves and state dicts skip it.
 +        self.device_weight = torch.as_tensor(

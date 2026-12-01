@@ -1,9 +1,9 @@
 diff --git a/python/sglang/srt/layers/clairic_sm120.py b/python/sglang/srt/layers/clairic_sm120.py
 new file mode 100644
-index 00000000..0d4924db
+index 00000000..ce188b00
 --- /dev/null
 +++ b/python/sglang/srt/layers/clairic_sm120.py
-@@ -0,0 +1,1030 @@
+@@ -0,0 +1,948 @@
 +"""In-worker ClairicHead readout for SGLang.
 +
 +`maybe_run_extend` runs `ClairicHead` (`fast_read_layout_gpu_only`) inside
@@ -735,9 +735,6 @@ index 00000000..0d4924db
 +    parts = [output["null"].float().flatten()]
 +    if "_fast_text_best" in output:
 +        parts += [output["_fast_text_best"].flatten(), output["_fast_text_prob"].flatten()]
-+    elif "text" in output:
-+        scores = output["text"].float().flatten(1)
-+        parts += [scores.argmax(dim=1).float(), torch.softmax(scores, dim=1).amax(dim=1)]
 +
 +    if "tags" in output:
 +        tag_log = torch.log_softmax(output["tags"].float(), dim=-1)
@@ -751,9 +748,6 @@ index 00000000..0d4924db
 +            output["_fast_number_copy_best"].flatten(),
 +            output["_fast_number_copy_prob"].flatten(),
 +        ]
-+    elif "number_copy" in output:
-+        scores = output["number_copy"].float().flatten(1)
-+        parts += [scores.argmax(dim=1).float(), torch.softmax(scores, dim=1).amax(dim=1)]
 +
 +    parts += [output[key].float().flatten() for key in cm_module.COMPACT_KEYS if key in output]
 +    if "slot_ids" in output:
@@ -783,13 +777,9 @@ index 00000000..0d4924db
 +            with_slots=True,
 +        )
 +        views = cm_module.prediction_views(kinds, queries, items, states.device)
-+        kv_per_layer = None
-+        if head.readout == "lexical":
-+            output, kv_per_layer = fast_forward_lexical(
-+                head, states, start, start + length, views, cm_module
-+            )
-+        else:
-+            output = head.forward_states(states, start, start + length, views)
++        output, kv_per_layer = fast_forward_lexical(
++            head, states, start, start + length, views, cm_module
++        )
 +
 +        if slots:
 +            width = max(map(len, slots))
@@ -798,31 +788,23 @@ index 00000000..0d4924db
 +                dtype=torch.long,
 +                device=states.device,
 +            )
-+            if head.answer_slot_routing:
-+                field_queries = views["query_positions"][slot_fields]
-+                slot_kinds = torch.tensor(
-+                    [
-+                        cm_module.ROUTE_KINDS.index(
-+                            "tags" if kinds[row] == "text_list" else kinds[row]
-+                        )
-+                        for row in slot_fields
-+                    ],
-+                    dtype=torch.long,
-+                    device=states.device,
-+                )
-+                lengths = torch.tensor(
-+                    [len(row) for row in slots], dtype=torch.long, device=states.device
-+                )
-+                if kv_per_layer is not None:
-+                    slot_states = _fast_answer_slot_states(
-+                        head, states, field_queries, slot_kinds, positions, lengths, kv_per_layer
-+                    ).flatten(0, 1)
-+                else:
-+                    slot_states = head.answer_slot_states(
-+                        states, field_queries, slot_kinds, positions, lengths, start + length
-+                    ).flatten(0, 1)
-+            else:
-+                slot_states = states[positions.flatten()]
++            field_queries = views["query_positions"][slot_fields]
++            slot_kinds = torch.tensor(
++                [
++                    cm_module.ROUTE_KINDS.index(
++                        "tags" if kinds[row] == "text_list" else kinds[row]
++                    )
++                    for row in slot_fields
++                ],
++                dtype=torch.long,
++                device=states.device,
++            )
++            lengths = torch.tensor(
++                [len(row) for row in slots], dtype=torch.long, device=states.device
++            )
++            slot_states = _fast_answer_slot_states(
++                head, states, field_queries, slot_kinds, positions, lengths, kv_per_layer
++            ).flatten(0, 1)
 +            ids, logprobs = fast_read_slots(slot_states, output_weight)
 +            output["slot_ids"] = ids.view(positions.shape)
 +            output["slot_log_probs"] = logprobs.view(positions.shape)
@@ -832,48 +814,12 @@ index 00000000..0d4924db
 +        torch.backends.cuda.matmul.allow_tf32 = prev_tf32
 +
 +
-+@torch.inference_mode()
-+def fast_read_record_gpu_only(
-+    head: Any,
-+    states: torch.Tensor,
-+    item: Any,
-+    output_weight: torch.Tensor,
-+    cm_module: Any,
-+) -> torch.Tensor:
-+    """Execute the complete GPU portion of `ClairicHead` and return compact FP32 vector on GPU."""
-+    return fast_read_layout_gpu_only(
-+        head, states, cm_module.prediction_layout(item), len(item.input_ids), output_weight, cm_module
-+    )
-+
-+
-+@torch.inference_mode()
-+def fast_read_record_decoded(
-+    head: Any,
-+    states: torch.Tensor,
-+    item: Any,
-+    output_weight: torch.Tensor,
-+    tokenizer: Any,
-+    cm_module: Any,
-+) -> dict[str, dict[str, Any]]:
-+    """Run optimized `ClairicHead` on `[seq_len, 5120]` hidden states + CPU decode."""
-+    compact = fast_read_record_gpu_only(head, states, item, output_weight, cm_module).cpu()
-+    expanded = cm_module.expand_output(
-+        compact,
-+        item,
-+        bins=head.bins.out_features,
-+        estimate_lexical=head.estimate_lexical,
-+        span_trim=head.span_trim,
-+        number_groups=head.number_groups,
-+        number_pointer=head.number_pointer,
-+    )
-+    return cm_module.decode_record(expanded, item, tokenizer)
 +# -----------------------------------------------------------------------------
 +# 5. SGLang LogitsProcessor & Sampler Integration Entrypoints
 +# -----------------------------------------------------------------------------
 +
 +import json
 +import os
-+import sys
 +import time
 +from pathlib import Path
 +
@@ -886,7 +832,6 @@ index 00000000..0d4924db
 +    "initialized": False,
 +    "head": None,
 +    "cm": None,
-+    "fallback_lm_weight": None,
 +    "pending_chunks": {},
 +}
 +
@@ -903,12 +848,9 @@ index 00000000..0d4924db
 +
 +
 +def _is_tp_rank_zero() -> bool:
-+    try:
-+        from sglang.srt.runtime_context import get_parallel
++    from sglang.srt.runtime_context import get_parallel
 +
-+        return int(get_parallel().tp_rank) == 0
-+    except Exception:
-+        return True
++    return int(get_parallel().tp_rank) == 0
 +
 +
 +def _evict_stale_pending(pending: dict[int, tuple[list[torch.Tensor], float]], now: float) -> None:
@@ -927,42 +869,27 @@ index 00000000..0d4924db
 +def _ensure_clairic_head(device: torch.device, lm_head: Any) -> None:
 +    if _HEAD_STATE["initialized"]:
 +        return
-+    head_dir_str = os.environ.get("CLAIRIC_HEAD_DIR", "")
-+    if not head_dir_str:
-+        raise RuntimeError(
-+            "CLAIRIC_HEAD_DIR must point to a directory containing clair_head.safetensors and clairic_runtime"
-+        )
-+    head_dir = Path(head_dir_str).resolve()
-+    if str(head_dir) not in sys.path:
-+        sys.path.insert(0, str(head_dir))
++    head_dir = Path(os.environ["CLAIRIC_HEAD_DIR"]).resolve()
 +
-+    from safetensors import safe_open
 +    from transformers import AutoTokenizer
 +    from clairic_runtime import model as cm
 +    from clairic_runtime.readout import load_head
 +
 +    tokenizer = AutoTokenizer.from_pretrained(head_dir, local_files_only=True)
 +    head = load_head(head_dir, match_bfloat16=True).to(device).eval()
++    if head.readout != "lexical" or not head.answer_slot_routing:
++        raise RuntimeError("ClairicHead readout needs a lexical head with answer-slot routing")
 +
 +    w = getattr(lm_head, "weight", None)
 +    if (
-+        w is not None
-+        and w.dtype == torch.bfloat16
-+        and w.ndim == 2
-+        and w.shape[1] == head.config["hidden_size"]
++        w is None
++        or w.dtype != torch.bfloat16
++        or w.ndim != 2
++        or w.shape[1] != head.config["hidden_size"]
 +    ):
-+        lm_w_bf16 = w
-+    else:
-+        shard_name = "model-00018-of-00018.safetensors"
-+        idx_file = head_dir / "model.safetensors.index.json"
-+        if idx_file.exists():
-+            wmap = json.loads(idx_file.read_text()).get("weight_map", {})
-+            shard_name = wmap.get("lm_head.weight", shard_name)
-+        with safe_open(head_dir / shard_name, framework="pt", device=str(device)) as f:
-+            lm_w_bf16 = f.get_tensor("lm_head.weight")
-+        _HEAD_STATE["fallback_lm_weight"] = lm_w_bf16
++        raise RuntimeError("ClairicHead needs an unquantized BF16 2-D lm_head.weight")
 +
-+    head.set_lexical_rows(tokenizer, lm_w_bf16)
++    head.set_lexical_rows(tokenizer, w)
 +    _HEAD_STATE["head"] = head
 +    _HEAD_STATE["cm"] = cm
 +    _HEAD_STATE["initialized"] = True
@@ -979,13 +906,9 @@ index 00000000..0d4924db
 +
 +    if not (
 +        _is_tp_rank_zero()
-+        and hasattr(logits_metadata, "forward_mode")
 +        and logits_metadata.forward_mode.is_extend()
-+        and not logits_metadata.forward_mode.is_target_verify()
-+        and not getattr(logits_metadata.forward_mode, "is_draft_extend", lambda: False)()
-+        and not getattr(logits_metadata.forward_mode, "is_draft_extend_v2", lambda: False)()
-+        and getattr(logits_metadata, "token_ids_logprobs", None)
-+        and getattr(logits_metadata, "extend_seq_lens_cpu", None)
++        and logits_metadata.token_ids_logprobs
++        and logits_metadata.extend_seq_lens_cpu
 +    ):
 +        return
 +
@@ -1016,17 +939,12 @@ index 00000000..0d4924db
 +                        chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
 +                    )[:expected_tokens]
 +                    _HEAD_STATE["pending_chunks"].pop(slot_tag, None)
-+                    lm_w = (
-+                        _HEAD_STATE["fallback_lm_weight"]
-+                        if _HEAD_STATE["fallback_lm_weight"] is not None
-+                        else lm_head.weight
-+                    )
 +                    compact = fast_read_layout_gpu_only(
 +                        _HEAD_STATE["head"],
 +                        full_hidden,
 +                        layout,
 +                        expected_tokens,
-+                        lm_w,
++                        lm_head.weight,
 +                        _HEAD_STATE["cm"],
 +                    ).cpu()
 +                    tmp_out = Path(f"/dev/shm/clairic_head_{slot_tag}.pt.tmp")
