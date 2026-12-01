@@ -14,16 +14,33 @@ import asyncio
 import itertools
 import json
 import os
+import uuid
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Mapping
 
 import torch
+from fastapi import Request
 
 MAGIC_HI = 248319
 MAGIC_LO = 248318
 TAG_BASE = 240000
 VISION_END_TOKEN_ID = 248054
+
+
+class UnsupportedModelError(ValueError):
+    """The request names a model this server does not serve."""
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate object key")
+    return obj
+
+
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
 
 
 def _common_prefix_ids(seqs: list[list[int]]) -> list[int]:
@@ -324,11 +341,10 @@ class ClairicConcurrentService:
     async def predict_async(self, request: Mapping[str, Any] | Any) -> dict[str, Any]:
         from clairic_model import _request
         from clairic_runtime.api import serialize_response
-        from clairic_runtime.errors import ClairRequestError
 
         validated = _request(request)
         if validated.model is not None and validated.model not in self._model_selectors:
-            raise ClairRequestError(
+            raise UnsupportedModelError(
                 f"Unsupported model '{validated.model}'. Use '{self.public_name}'."
             )
         self.in_flight += 1
@@ -349,11 +365,40 @@ class ClairicConcurrentService:
 
 
 def create_fastapi_app(service: ClairicConcurrentService) -> Any:
-    """Create a production ASGI HTTP application exposing `/v1/extract`, `/systemone`, `/health`, `/idle`, and `/metrics`."""
-    from fastapi import FastAPI, HTTPException, Response
-    from sglang.srt.entrypoints.server_utils import add_prometheus_middleware
+    """Create a production ASGI HTTP application exposing System One extraction at `/v1/systemone`, plus `/health`, `/idle`, and `/metrics`.
 
-    app = FastAPI(title="Clairic server")
+    Errors use System One's envelope and `X-System-One-Error-Code` header; every response carries `X-Request-Id`.
+    """
+    from fastapi import FastAPI, Response
+    from fastapi.responses import JSONResponse
+    from sglang.srt.entrypoints.server_utils import add_prometheus_middleware
+    from starlette.exceptions import HTTPException
+
+    app = FastAPI(title="Clairic server", docs_url=None, redoc_url=None, openapi_url=None)
+
+    def error(request: Request, status: int, code: str, message: str, headers: Mapping[str, str] | None = None) -> JSONResponse:
+        rid = request.state.request_id
+        return JSONResponse(
+            {"error": {"code": code, "message": message, "request_id": rid}, "request_id": rid},
+            status_code=status,
+            headers={**(headers or {}), "X-System-One-Error-Code": code, "X-Request-Id": rid},
+        )
+
+    @app.middleware("http")
+    async def request_id(request: Request, call_next: Any) -> Response:
+        request.state.request_id = uuid.uuid4().hex
+        response = await call_next(request)
+        response.headers["X-Request-Id"] = request.state.request_id
+        return response
+
+    @app.exception_handler(HTTPException)
+    async def http_error(request: Request, exc: HTTPException) -> JSONResponse:
+        code = {404: "not_found", 405: "method_not_allowed"}.get(exc.status_code, "internal_error")
+        return error(request, exc.status_code, code, str(exc.detail), exc.headers)
+
+    @app.exception_handler(Exception)
+    async def internal_error(request: Request, exc: Exception) -> JSONResponse:
+        return error(request, 500, "internal_error", "Internal server error.")
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
@@ -369,18 +414,30 @@ def create_fastapi_app(service: ClairicConcurrentService) -> Any:
     async def idle() -> Response:
         return Response(status_code=200 if service.in_flight == 0 else 503)
 
-    @app.post("/v1/extract")
-    @app.post("/systemone")
-    async def extract_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
+    @app.post("/v1/systemone")
+    async def extract_endpoint(request: Request) -> Any:
+        try:
+            payload = json.loads(
+                (await request.body()).decode("utf-8"),
+                object_pairs_hook=_unique_keys,
+                parse_constant=_reject_constant,
+            )
+        except (ValueError, RecursionError):
+            payload = None
+        if not isinstance(payload, dict):
+            return error(request, 400, "invalid_json", "Request body must be a JSON object.")
+
         from pydantic import ValidationError
         from clairic_runtime.errors import ClairInferenceError, ClairRequestError
 
         try:
             return await service.predict_async(payload)
+        except UnsupportedModelError as exc:
+            return error(request, 422, "unsupported_model", str(exc))
         except (ClairRequestError, ValidationError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return error(request, 422, "invalid_request", str(exc))
         except ClairInferenceError as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
+            return error(request, 500, "internal_error", str(exc))
 
     add_prometheus_middleware(app)
     return app
