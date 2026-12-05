@@ -5,7 +5,7 @@ variable "GIT_SHA" {}
 
 variable "VERSION" {
   // renovate: datasource=docker depName=ghcr.io/koush/scrypted versioning=regex:^v(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)-noble-full$
-  default = "v0.148.16-noble-full"
+  default = "v0.149.0-noble-full"
 }
 
 group "default" {
