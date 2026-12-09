@@ -1,4 +1,4 @@
-FROM docker.io/nvidia/cuda:13.5.0-devel-ubuntu24.04 AS build
+FROM docker.io/nvidia/cuda:13.5.1-devel-ubuntu24.04 AS build
 
 ARG VERSION
 
@@ -15,7 +15,7 @@ RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=all \
     && python3 -m venv .venv \
     && .venv/bin/pip install --no-cache-dir -r requirements.txt
 
-FROM docker.io/nvidia/cuda:13.5.0-runtime-ubuntu24.04
+FROM docker.io/nvidia/cuda:13.5.1-runtime-ubuntu24.04
 
 # Basalt dlopens FFmpeg's shared libraries for video input; it never runs the ffmpeg CLI.
 RUN apt-get update \
