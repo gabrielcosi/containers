@@ -5,7 +5,7 @@ variable "GIT_SHA" {}
 
 variable "VERSION" {
   // renovate: datasource=github-releases depName=jesdga95/basalt versioning=regex:^v(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)$
-  default = "v0.7.1"
+  default = "v0.7.2"
 }
 
 group "default" {
