@@ -3,17 +3,17 @@ FROM docker.io/nvidia/cuda:13.5.1-devel-ubuntu24.04 AS build
 ARG VERSION
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates cmake git python3 python3-venv \
+    && apt-get install -y --no-install-recommends ca-certificates cmake git python3 \
     && rm -rf /var/lib/apt/lists/*
 
 ADD --keep-git-dir=true https://github.com/jesdga95/basalt.git#${VERSION} /app
 
 WORKDIR /app
 
+# The build makes .venv with uv on /usr/bin/python3, which the runtime stage has at the same path.
 RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=all \
-    && cmake --build build -j"$(nproc)" \
-    && python3 -m venv .venv \
-    && .venv/bin/pip install --no-cache-dir -r requirements.txt
+    && UV_PYTHON=/usr/bin/python3 UV_PYTHON_PREFERENCE=only-system UV_PYTHON_DOWNLOADS=never UV_COMPILE_BYTECODE=1 \
+       cmake --build build -j"$(nproc)"
 
 FROM docker.io/nvidia/cuda:13.5.1-runtime-ubuntu24.04
 
@@ -29,7 +29,8 @@ COPY --from=build /app/bin /app/bin
 COPY --from=build /app/serve /app/serve
 COPY --from=build /app/tools /app/tools
 COPY --from=build /app/data /app/data
-COPY --from=build /app/requirements.txt /app/LICENSE /app/THIRD_PARTY_LICENSES /app/
+COPY --from=build /app/docs /app/docs
+COPY --from=build /app/uv.lock /app/LICENSE /app/THIRD_PARTY_LICENSES /app/
 
 ENV HOME=/data \
     PATH=/app/bin:$PATH \
