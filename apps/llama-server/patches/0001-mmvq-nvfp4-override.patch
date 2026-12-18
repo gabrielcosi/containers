@@ -1,16 +1,16 @@
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index a85155360..7d37f9fd6 100644
+index fe0c4d3c0..c59414dec 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -4,6 +4,7 @@
- #include "vecdotq.cuh"
+@@ -13,6 +13,7 @@
  
+ #include <algorithm>
  #include <cstdint>
 +#include <cstdlib>
  #include <type_traits>
  
  // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
-@@ -315,10 +316,30 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
+@@ -345,10 +346,30 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
      return MMVQ_MAX_BATCH_SIZE;
  }
  
