@@ -1,8 +1,8 @@
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 51da7ac8b..c768b6707 100644
+index 7907794b1..763e688dc 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -352,6 +352,10 @@ struct server_slot {
+@@ -361,6 +361,10 @@ struct server_slot {
  
      server_prompt prompt;
  
@@ -10,10 +10,10 @@ index 51da7ac8b..c768b6707 100644
 +    // the task. it is shared with the prompt cache, so its id_task stays as is. only compared, never dereferenced
 +    const common_prompt_checkpoint * ckpt_reused = nullptr;
 +
-     bool prompt_save(server_prompt_cache & prompt_cache) const {
-         if (prompt.tokens.size() == 0) {
-             return false;
-@@ -471,6 +475,8 @@ struct server_slot {
+     // the slot waits for the task of another slot to process the start of the prompt, then copies it
+     int     id_slot_donor  = -1;
+     int     id_task_donor  = -1;
+@@ -506,6 +510,8 @@ struct server_slot {
  
          n_predict_max = -1;
  
@@ -22,7 +22,7 @@ index 51da7ac8b..c768b6707 100644
          llama_set_sampler(ctx_tgt, id, nullptr);
  
          // clear alora start
-@@ -2754,6 +2760,17 @@ private:
+@@ -2983,6 +2989,17 @@ private:
      void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
          const int id_task = slot.task->id;
  
@@ -40,7 +40,7 @@ index 51da7ac8b..c768b6707 100644
          // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
          // before the last min-step tokens, only the newest checkpoint of every min-step span is kept
          {
-@@ -2765,7 +2782,7 @@ private:
+@@ -2994,7 +3011,7 @@ private:
                  const auto & cur = **it;
  
                  const bool keep =
