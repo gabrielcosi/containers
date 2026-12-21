@@ -2,7 +2,7 @@ ARG VERSION
 FROM docker.io/lmsysorg/sglang:${VERSION}
 
 # renovate: datasource=pypi depName=pypdfium2
-ARG PYPDFIUM2_VERSION=5.15.2
+ARG PYPDFIUM2_VERSION=5.16.0
 
 COPY patches/ /patches/
 
