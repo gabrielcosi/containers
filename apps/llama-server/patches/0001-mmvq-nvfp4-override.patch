@@ -1,43 +1,40 @@
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index fe0c4d3c0..c59414dec 100644
+index 3108d45fd..652d50f3a 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -13,6 +13,7 @@
+@@ -11,6 +11,7 @@
+ #include "unary.cuh"
  
- #include <algorithm>
  #include <cstdint>
 +#include <cstdlib>
  #include <type_traits>
  
- // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
-@@ -345,10 +346,30 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
-     return MMVQ_MAX_BATCH_SIZE;
+ // Per-architecture maximum batch size for which MMVQ should be used for MUL_MAT_ID.
+@@ -24,10 +25,27 @@ int ggml_cuda_mmvq_get_mmid_max_batch(ggml_type type, int cc) {
+     return 0;
  }
  
-+// GGML_CUDA_MMVQ_MAX_NVFP4=<n> overrides the largest batch size that uses MMVQ for NVFP4, clamped to [0, MMVQ_MAX_BATCH_SIZE]
-+static int ggml_cuda_mmvq_max_nvfp4_env() {
++// GGML_CUDA_MMVQ_MAX_NVFP4=<n> lowers the largest MUL_MAT batch size that uses MMVQ for NVFP4
++static int64_t ggml_cuda_mmvq_max_nvfp4_env() {
 +    const char * env = getenv("GGML_CUDA_MMVQ_MAX_NVFP4");
 +    if (env == nullptr) {
-+        return -1;
++        return MMVQ_MAX_BATCH_SIZE;
 +    }
 +    char * end = nullptr;
 +    const long value = strtol(env, &end, 10);
-+    if (end == env) {
-+        return -1;
-+    }
-+    return value < 0 ? 0 : value > MMVQ_MAX_BATCH_SIZE ? MMVQ_MAX_BATCH_SIZE : (int) value;
++    return end == env ? MMVQ_MAX_BATCH_SIZE : value;
 +}
 +
  bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
-     if (!ggml_is_quantized(type)) {
+     if (!ggml_is_quantized(type) || ne11 > MMVQ_MAX_BATCH_SIZE) {
          return false;
      }
 +    if (type == GGML_TYPE_NVFP4) {
-+        static const int max_nvfp4 = ggml_cuda_mmvq_max_nvfp4_env();
-+        if (max_nvfp4 >= 0) {
-+            return ne11 <= max_nvfp4;
++        static const int64_t max_nvfp4 = ggml_cuda_mmvq_max_nvfp4_env();
++        if (ne11 > max_nvfp4) {
++            return false;
 +        }
 +    }
-     // k-quants cost more to decode and mvq redoes that per column, so MMQ wins sooner.
-     // Only list quant-types MMQ supports, others would fall back to cuBLAS.
-     if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_ADA_LOVELACE) {
+     return ggml_cuda_mmvq_get_config(type, ne11, GGML_CUDA_MMVQ_K_DEFAULT, cc).type != GGML_TYPE_COUNT;
+ }
+ 
